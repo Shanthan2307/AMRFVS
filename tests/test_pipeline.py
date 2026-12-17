@@ -108,7 +108,8 @@ def test_end_to_end(pipeline):
     assert st.item("lem-2").lean_code == "theorem lem_2 (n : Nat) : d n = n + n"
     assert st.item("thm-4").fidelity == "suspect"
 
-    st = pipe.approve(st)
+    # thm-4 is flagged as suspect: "approve all" skips it, so the researcher names it explicitly
+    st = pipe.approve(st, approve_ids=["def-1", "lem-2", "thm-3", "thm-4"])
     st = pipe.run(st)
     assert st.stage == "done", st.error
 
@@ -167,3 +168,111 @@ def test_check_lean_tool_refuses_code_execution(tmp_path, monkeypatch):
     assert good["ok"] is True and good["axioms"] == {"t": []}
     err = asyncio.run(mcp_server.check_lean("theorem t : 2 + 2 = 5 := by decide"))
     assert err["ok"] is False and err["errors"]
+
+
+def test_long_paper_is_read_in_parts(tmp_path):
+    """Results stated in part 1 and proved in part 2 get their proofs linked across parts."""
+    import json as _json
+
+    intro = "\\section{Introduction}\nLet $n$ be a natural number.\n" + "Background. " * 40 + \
+        "\n\\begin{theorem}\\label{main} $n + 0 = n$. \\end{theorem}\n"
+    proofs = "\\section{Proofs}\n" + "Discussion. " * 40 + \
+        "\n\\begin{proof}[Proof of Theorem \\ref{main}] By the definition of addition on naturals.\n\\end{proof}\n"
+    paper = intro + proofs
+    seen = []
+
+    def respond(system, prompt):
+        seen.append(prompt)
+        if "part 1 of 2" in prompt:
+            return "```json\n" + _json.dumps({"standing": "n natural number", "items": [
+                {"id": "thm-main", "kind": "theorem", "label": "Theorem 1", "statement": "For $n\\in\\mathbb N$, $n+0=n$.",
+                 "proof_start": "", "depends_on": [], "tex_label": "main"}], "proofs": []}) + "\n```"
+        assert "part 2 of 2" in prompt and "thm-main" in prompt and "n natural number" in prompt
+        return "```json\n" + _json.dumps({"standing": "n natural number", "items": [], "proofs": [
+            {"id": "main", "proof_start": "\\begin{proof}[Proof of Theorem \\ref{main}] By the definition"}]}) + "\n```"
+
+    s = Settings(workspace=str(tmp_path / "ws"), use_mathlib=False, auto_push=False, notify_desktop=False,
+                 extract_chunk_chars=len(intro) + 10)
+    pipe = Pipeline(s, ScriptedLLM(respond), workspace=LeanWorkspace(s.workspace_path, use_mathlib=False))
+    st = pipe.create(paper_text=paper, title="Parts")
+    pipe._extract(st)
+    assert len(seen) == 2
+    [it] = st.items
+    assert it.proof_tex.startswith("\\begin{proof}[Proof of Theorem") and it.proof_tex.endswith("\\end{proof}")
+
+
+def test_part_merge_keys():
+    from amrfvs.pipeline import _find, _item_keys
+
+    rows = [{"id": "def-2.1", "tex_label": ""}, {"id": "lem-2.1", "tex_label": "lemma2_1"},
+            {"id": "thm-MT-2", "tex_label": "MT-2"}]
+    k = _item_keys(rows)
+    assert _find(k, "MT-2")["id"] == "thm-MT-2"
+    assert _find(k, "proof-thm-MT-2")["id"] == "thm-MT-2"
+    assert _find(k, "2.1")["id"] == "lem-2.1"  # proofs never belong to definitions
+    k2 = _item_keys([{"id": "thm-2.1"}, {"id": "lem-2.1"}])
+    assert _find(k2, "2.1") is None  # Theorem 2.1 and Lemma 2.1: ambiguous, so no guess
+
+
+def _formalize_with(pipeline, answers):
+    """Run extraction + statement formalization with scripted formalizer answers (real Lean)."""
+    pipe, ws, llm, events = pipeline
+    queue = list(answers)
+
+    def respond(system, prompt):
+        if system == prompts.SYSTEM_FORMALIZE:
+            return queue.pop(0)
+        return responder(system, prompt)
+
+    llm._responder = respond
+    st = pipe.create(paper_text=PAPER, title="Doubling")
+    pipe._extract(st)
+    pipe._formalize(st)
+    return st
+
+
+def test_repair_answer_with_only_the_fixed_item_keeps_the_rest(pipeline):
+    only_fix = "<preamble>\n</preamble>\n<lean>\n-- @item lem-2\ntheorem lem_2 (n : Nat) : d n = n + n := by sorry\n</lean>"
+    st = _formalize_with(pipeline, [FORMAL_BAD, only_fix])
+    assert [i.status for i in st.items] == ["formalized"] * 4
+    assert st.item("lem-2").lean_code.endswith("d n = n + n")
+
+
+def test_malformed_repair_answer_does_not_wipe_statements(pipeline):
+    st = _formalize_with(pipeline, [FORMAL_BAD, "Sorry, here is my reasoning but no code.", FORMAL_GOOD])
+    assert [i.status for i in st.items] == ["formalized"] * 4
+
+
+def test_nothing_formalized_stops_without_publishing(pipeline):
+    junk = "no code here"
+    with pytest.raises(ValueError, match="no statement could be formalized|no `-- @item"):
+        _formalize_with(pipeline, [junk, junk, junk])
+
+
+def test_approve_all_skips_flagged_statements(pipeline):
+    pipe, ws, llm, events = pipeline
+    st = pipe.run(pipe.create(paper_text=PAPER))
+    assert st.item("thm-4").fidelity == "suspect"
+    st = pipe.approve(st)  # "all"
+    assert st.item("thm-4").status == "rejected" and "suspect" in st.item("thm-4").status_note
+    assert all(st.item(i).status == "approved" for i in ("def-1", "lem-2", "thm-3"))
+
+
+def test_auto_approve_refuses_when_everything_is_flagged(pipeline):
+    pipe, ws, llm, events = pipeline
+    st = pipe.run(pipe.create(paper_text=PAPER))
+    for it in st.items:
+        it.fidelity = "suspect"
+    with pytest.raises(ValueError, match="nothing to approve"):
+        pipe.approve(st, approver="auto")
+    assert st.stage == "awaiting_approval"  # nothing locked, nothing published
+
+
+def test_grounding_lookup_with_real_lean(pipeline):
+    from amrfvs.grounding import grounding_text
+
+    pipe, ws, llm, events = pipeline
+    errors = "line 1: Unknown identifier `Nat.addComm`\n    > theorem t (a b : Nat) : a + b = b + a := Nat.add_comm a b"
+    text = grounding_text(ws, "theorem t (a b : Nat) : a + b = b + a := Nat.add_comm a b", errors)
+    assert "Nat.add_comm : ∀ (n m : Nat), n + m = m + n" in text
+    assert "Nat.addComm" in text.split("do not exist")[1]

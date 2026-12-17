@@ -73,6 +73,7 @@ class Settings:
     ci_timeout_minutes: int = 60
     lean_timeout_seconds: int = 900
     max_output_tokens: int = 32768
+    extract_chunk_chars: int = 30000  # papers longer than this are read section by section; 0 = whole
     # Notifications
     notify_desktop: bool = True
     notify_webhook: str = ""  # Slack / Discord / Teams incoming webhook

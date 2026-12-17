@@ -191,3 +191,33 @@ def test_module_name_all_caps_title():
     assert module_name("APPELL'S HYPERGEOMETRIC SERIES OVER FINITE FIELDS") == \
         "AppellSHypergeometricSeriesOverFiniteFields"
     assert module_name("Elementary Sums: an AMRFVS Test") == "ElementarySumsAnAMRFVSTest"
+
+
+def test_slice_proof_from_quoted_start():
+    paper = r"""\begin{theorem}\label{t} $1+1=2$. \end{theorem}
+\begin{proof}[Proof of Theorem \ref{t}] By   definition of
+addition we have $1+1=2$.
+\end{proof}
+\begin{lemma} Next. \end{lemma}
+**Lemma 3** In a markdown paper
+Proof. Trivial, as shown above.
+## Section 4
+"""
+    got = prompts.slice_proof(paper, r"\begin{proof}[Proof of Theorem \ref{t}] By definition of addition")
+    assert got.startswith(r"\begin{proof}") and got.endswith(r"\end{proof}")
+    md = prompts.slice_proof(paper, "Proof. Trivial, as shown above.")
+    assert md == "Proof. Trivial, as shown above."
+    assert prompts.slice_proof(paper, "words that are not in the paper at all") == ""
+    assert prompts.slice_proof(paper, "") == ""
+
+
+def test_grounding_candidates():
+    from amrfvs.grounding import candidate_names
+
+    code = "noncomputable def binom (A B : MulChar F ℂ) : ℂ := (B (-1) / q) * ∑ x : F, A x"
+    errors = ("line 1: Unknown identifier `q`\n    > noncomputable def binom (A B : MulChar F ℂ) : ℂ := (B (-1) / q)\n"
+              "line 2: Application type mismatch\n    > jacobiSum A B = gaussSum A (-1) + δ")
+    names = candidate_names(code, errors)
+    assert names[0] == "q"  # reported unknown by Lean: kept even though it is short
+    assert {"MulChar", "jacobiSum", "gaussSum"} <= set(names)
+    assert not {"binom", "A", "B", "x", "def", "noncomputable"} & set(names)  # local names and keywords

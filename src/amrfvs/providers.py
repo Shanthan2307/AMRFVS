@@ -21,7 +21,7 @@ class LLMError(RuntimeError):
 class LLM(Protocol):
     name: str
 
-    def complete(self, system: str, prompt: str) -> str: ...
+    def complete(self, system: str, prompt: str, think: bool = True) -> str: ...
 
 
 # Claude models that take adaptive thinking + effort.
@@ -48,7 +48,7 @@ class AnthropicLLM:
         self.effort = effort
         self.name = f"anthropic:{model}"
 
-    def complete(self, system: str, prompt: str) -> str:
+    def complete(self, system: str, prompt: str, think: bool = True) -> str:
         a = self._a
         params: dict = {
             "model": self.model,
@@ -59,8 +59,9 @@ class AnthropicLLM:
         }
         if self.model.startswith(_ADAPTIVE_PREFIXES):
             params["thinking"] = {"type": "adaptive"}
-            if self.effort:
-                params["output_config"] = {"effort": self.effort}
+            effort = self.effort if think else "low"
+            if effort:
+                params["output_config"] = {"effort": effort}
         try:
             if self.model in _FALLBACK_MODELS:
                 with self.client.beta.messages.stream(
@@ -97,9 +98,15 @@ class AnthropicLLM:
         return text
 
 
+class _ThinkingExhausted(LLMError):
+    """The model spent its whole output budget thinking and wrote no answer."""
+
+
 class OpenAICompatLLM:
     STALL_SECONDS = 300.0
     ATTEMPTS = 3
+    # Servers that switch a model's thinking off through its chat template (vLLM-style).
+    NO_THINK_PROVIDERS = ("featherless", "custom")
 
     def __init__(self, provider: str, model: str, api_key: str | None, base_url: str | None,
                  max_tokens: int | None = 32768):
@@ -124,13 +131,20 @@ class OpenAICompatLLM:
         # limits are often too small. OpenAI's own API takes max_completion_tokens instead.
         self.max_tokens = max_tokens
         self._max_param = "max_completion_tokens" if provider == "openai" else "max_tokens"
+        self._can_stop_thinking = provider in self.NO_THINK_PROVIDERS
 
-    def complete(self, system: str, prompt: str) -> str:
+    def complete(self, system: str, prompt: str, think: bool = True) -> str:
         o = self._o
         last: Exception | None = None
+        think = think or not self._can_stop_thinking
         for attempt in range(self.ATTEMPTS):
             try:
-                return self._stream_once(system, prompt)
+                return self._stream_once(system, prompt, think)
+            except _ThinkingExhausted:
+                if not think:
+                    raise
+                think = False  # it thought until the budget ran out: ask again without thinking
+                continue
             except o.AuthenticationError as e:
                 raise LLMError(f"{self.provider} rejected the API key (401). Run `amrfvs init` to enter a new one.") from e
             except o.NotFoundError as e:
@@ -138,6 +152,9 @@ class OpenAICompatLLM:
             except o.RateLimitError as e:
                 last = e
             except o.APIStatusError as e:
+                if not think and e.status_code == 400 and "chat_template" in str(e.message):
+                    self._can_stop_thinking = think = True  # this server does not take the switch
+                    continue
                 cap = _limit_from_error(e, self.max_tokens) if self.max_tokens else None
                 if e.status_code == 400 and cap and cap < self.max_tokens:
                     self.max_tokens = cap  # provider told us its limit: use it and retry now
@@ -150,11 +167,13 @@ class OpenAICompatLLM:
             time.sleep(min(60, 10 * 2 ** attempt))
         raise LLMError(f"{self.name} failed after {self.ATTEMPTS} attempts: {last}") from last
 
-    def _stream_once(self, system: str, prompt: str) -> str:
+    def _stream_once(self, system: str, prompt: str, think: bool = True) -> str:
         parts: list[str] = []
         finish = None
         try:
-            extra = {self._max_param: self.max_tokens} if self.max_tokens else {}
+            extra: dict = {self._max_param: self.max_tokens} if self.max_tokens else {}
+            if not think:
+                extra["extra_body"] = {"chat_template_kwargs": {"thinking": False, "enable_thinking": False}}
             stream = self.client.chat.completions.create(
                 model=self.model, stream=True, **extra,
                 messages=[{"role": "system", "content": system}, {"role": "user", "content": prompt}],
@@ -173,6 +192,8 @@ class OpenAICompatLLM:
         text = "".join(parts)
         if not text.strip():
             if finish == "length":
+                if think and self._can_stop_thinking:
+                    raise _ThinkingExhausted("output budget spent on thinking")
                 raise LLMError(
                     f"{self.name} used its whole output budget ({self.max_tokens or 'provider default'} tokens) "
                     "before answering (reasoning models think first). Raise it with "
@@ -200,7 +221,7 @@ class ScriptedLLM:
         self.calls: list[tuple[str, str]] = []
         self._responder = responder
 
-    def complete(self, system: str, prompt: str) -> str:
+    def complete(self, system: str, prompt: str, think: bool = True) -> str:
         self.calls.append((system, prompt))
         if callable(self._responder):
             return self._responder(system, prompt)

@@ -10,6 +10,8 @@ from the CLI or from the MCP server.
 """
 from __future__ import annotations
 
+import time
+
 import datetime as dt
 import json
 import re
@@ -58,6 +60,43 @@ class FileBuilder:
             if s <= line <= e:
                 return t
         return None
+
+
+def _norm_key(k) -> str:
+    return str(k or "").strip().lower()
+
+
+def _loose_key(k) -> str:
+    """'thm-MT-2', 'proof-thm-MT-2' and 'MT-2' all give 'mt2'. Only used when it is unambiguous."""
+    k = _norm_key(k)
+    changed = True
+    while changed:
+        changed = False
+        for pre in ("proof", "theorem", "thm", "lemma", "lem", "proposition", "prop", "corollary", "cor"):
+            if k.startswith(pre) and len(k) > len(pre) + 1 and not k[len(pre)].isalnum():
+                k, changed = k[len(pre) + 1:], True
+    return "".join(ch for ch in k if ch.isalnum())
+
+
+def _item_keys(rows: list[dict]) -> dict[str, dict]:
+    """Exact ids and \\label keys, plus loose keys that point to exactly one item."""
+    keys: dict[str, dict] = {}
+    loose: dict[str, list[dict]] = {}
+    for r in rows:
+        for k in (r.get("id"), r.get("tex_label")):
+            if _norm_key(k):
+                keys.setdefault(_norm_key(k), r)
+                lk = _loose_key(k)
+                if lk and r not in loose.setdefault(lk, []):
+                    loose[lk].append(r)
+    for lk, rs in loose.items():
+        if len(rs) == 1:
+            keys.setdefault("~" + lk, rs[0])
+    return keys
+
+
+def _find(keys: dict[str, dict], k) -> dict | None:
+    return keys.get(_norm_key(k)) or keys.get("~" + _loose_key(k))
 
 
 def _lean_ident(item_id: str, kind: str, used: set[str]) -> str:
@@ -111,10 +150,19 @@ class Pipeline:
             except Exception:
                 pass
 
-    def _ask(self, system: str, prompt: str) -> str:
+    def _ask(self, system: str, prompt: str, think: bool = True) -> str:
         if self.llm is None:
             raise LLMError("No AI provider is configured. Run `amrfvs init`.")
-        return self.llm.complete(system, prompt)
+        out = self.llm.complete(system, prompt) if think else self.llm.complete(system, prompt, think=False)
+        try:  # local only (.amrfvs/ is never pushed): lets you see what the AI actually answered
+            log = self.ws.root / ".amrfvs" / "ai-log"
+            log.mkdir(parents=True, exist_ok=True)
+            stamp = time.strftime("%Y%m%d-%H%M%S")
+            (log / f"{stamp}-{len(list(log.iterdir())):04d}.txt").write_text(
+                f"SYSTEM: {system[:200]}\n\n=== PROMPT (first 3000 chars) ===\n{prompt[:3000]}\n\n=== ANSWER ===\n{out}")
+        except OSError:
+            pass
+        return out
 
     # ------------------------------------------------------------------ jobs
     def create(
@@ -181,20 +229,37 @@ class Pipeline:
         approve_ids: list[str] | None = None,
         reject_ids: list[str] | None = None,
         approver: str = "researcher",
+        include_suspect: bool = False,
     ) -> PaperState:
+        """Lock statements. approve_ids=None means "all": every statement the fidelity check
+        found faithful, plus the flagged ones only with include_suspect. Ids listed explicitly
+        are approved whatever their flag (a person looked at them)."""
         if st.stage != AWAITING_APPROVAL:
             raise ValueError(f"paper {st.id} is not waiting for approval (stage: {st.stage})")
         reject = set(reject_ids or [])
         unknown = (set(approve_ids or []) | reject) - {i.id for i in st.items}
         if unknown:
             raise ValueError(f"unknown item ids: {', '.join(sorted(unknown))}")
-        for it in st.items:
-            if it.status != "formalized":
-                continue
+        pending = [i for i in st.items if i.status == "formalized"]
+
+        def chosen(it: Item) -> bool:
+            if it.id in reject:
+                return False
+            if approve_ids is not None:
+                return it.id in approve_ids
+            return it.fidelity != "suspect" or include_suspect
+
+        if pending and not any(chosen(i) for i in pending):
+            raise ValueError(
+                "nothing to approve: every statement was flagged as suspect or rejected. Review them with "
+                f"`amrfvs approve {st.id} --show`, then approve by id (--item) or restart the paper.")
+        for it in pending:
             if it.id in reject:
                 it.status, it.status_note = "rejected", "rejected by the researcher"
-            elif approve_ids is None or it.id in approve_ids:
+            elif chosen(it):
                 it.status = "approved"
+            elif it.fidelity == "suspect":
+                it.status, it.status_note = "rejected", "flagged as suspect by the fidelity check; not approved"
             else:
                 it.status, it.status_note = "rejected", "not approved"
         st.approved_by = approver
@@ -207,9 +272,8 @@ class Pipeline:
     def _extract(self, st: PaperState) -> None:
         st.stage = EXTRACTING
         self._event(st, "Reading the paper and extracting definitions and results")
-        raw = self._ask(prompts.SYSTEM_EXTRACT, prompts.extract_prompt(self.store.load_text(st.id), st.title))
-        data = prompts.parse_json_block(raw)
-        rows = data.get("items", []) if isinstance(data, dict) else data
+        paper = self.store.load_text(st.id)
+        rows = self._extract_rows(st, paper)
         items: list[Item] = []
         ids: set[str] = set()
         names: set[str] = set()
@@ -223,7 +287,8 @@ class Pipeline:
             ids.add(iid)
             it = Item(
                 id=iid, kind=kind, label=str(d.get("label") or iid),
-                statement_tex=str(d.get("statement", "")), proof_tex=str(d.get("proof", "") or ""),
+                statement_tex=str(d.get("statement", "")),
+                proof_tex=str(d.get("proof") or "") or prompts.slice_proof(paper, str(d.get("proof_start") or "")),
                 depends_on=[str(x) for x in d.get("depends_on", []) or []],
             )
             if it.is_theorem:
@@ -236,17 +301,72 @@ class Pipeline:
         nd = sum(not i.is_theorem for i in items)
         self._event(st, f"Found {nd} definitions and {len(items) - nd} results")
 
+    def _extract_rows(self, st: PaperState, paper: str) -> list[dict]:
+        """Ask the AI for the paper's items: in one call, or part by part for long papers.
+        Extraction is transcription, so thinking is switched off where the provider allows."""
+        parts = prompts.split_paper(paper, int(getattr(self.s, "extract_chunk_chars", 0) or 0))
+        if len(parts) == 1:
+            raw = self._ask(prompts.SYSTEM_EXTRACT, prompts.extract_prompt(paper, st.title), think=False)
+            data = prompts.parse_json_block(raw)
+            return data.get("items", []) if isinstance(data, dict) else data
+        self._event(st, f"Long paper: reading it in {len(parts)} parts")
+        rows: list[dict] = []
+        standing = ""
+        for k, part in enumerate(parts, 1):
+            earlier = [{"id": str(r.get("id", "")), "label": str(r.get("label", "")),
+                        "tex_label": str(r.get("tex_label", "") or ""), "statement": str(r.get("statement", ""))}
+                       for r in rows]
+            raw = self._ask(prompts.SYSTEM_EXTRACT,
+                            prompts.extract_part_prompt(part, k, len(parts), st.title, standing, earlier), think=False)
+            data = prompts.parse_json_block(raw)
+            if not isinstance(data, dict):
+                data = {"items": data}
+            standing = str(data.get("standing") or standing)
+            by_key = _item_keys(rows)
+            new, proofs = [], list(data.get("proofs", []) or [])
+            for r in data.get("items", []) or []:
+                if not isinstance(r, dict):
+                    continue
+                twin = (by_key.get(_norm_key(r.get("tex_label"))) if r.get("tex_label") else None) \
+                    or by_key.get(_norm_key(r.get("id")))
+                if twin is None and re.search(r"proof", str(r.get("id", "")) + " " + str(r.get("label", "")), re.I):
+                    twin = _find(by_key, re.sub(r"[-_ ]?proof(?:[-_ ]of)?[-_ ]?", "", str(r.get("id", "")), flags=re.I))
+                stmt = str(r.get("statement", "")).strip().lower()
+                if twin is not None or stmt.startswith(("see earlier", "see part", "(see")):
+                    # a result from an earlier part listed again (usually because its proof is here)
+                    if twin is not None and r.get("proof_start"):
+                        proofs.append({"id": twin.get("id"), "proof_start": r.get("proof_start")})
+                    continue
+                new.append(r)
+            rows.extend(new)
+            by_key = _item_keys(rows)
+            linked = 0
+            for pr in proofs:
+                r = _find(by_key, pr.get("id")) if isinstance(pr, dict) else None
+                if r is not None and not r.get("proof_start") and not r.get("proof"):
+                    r["proof_start"] = str(pr.get("proof_start") or "")
+                    linked += 1
+            self._event(st, f"Part {k}/{len(parts)}: {len(new)} new item(s)"
+                            + (f", {linked} proof(s) of earlier results" if linked else ""))
+        return rows
+
     # ----------------------------------------------------------- 2. formalize
-    def _apply_formalization(self, st: PaperState, answer: str) -> dict[str, list[str]]:
+    def _apply_formalization(self, st: PaperState, answer: str, repair: bool = False) -> dict[str, list[str]]:
         fa = prompts.parse_formalization(answer)
-        st.preamble = fa.preamble
-        st.formalization_notes = fa.notes
         blocks = {bid: (skip, code) for bid, skip, code in fa.blocks}
+        if not blocks:  # malformed answer (wrong format, cut off...): keep what we had, ask again
+            return {"__general__": ["your answer contained no `-- @item <id>` blocks inside <lean>...</lean>; "
+                                    "answer again in the required <preamble>/<lean>/<notes> format with every item"]}
+        if fa.preamble or not repair:
+            st.preamble = fa.preamble
+        st.formalization_notes = fa.notes or st.formalization_notes
         problems: dict[str, list[str]] = {}
         for it in st.items:
             if it.status == "rejected":
                 continue
             if it.id not in blocks:
+                if repair and it.lean_code:
+                    continue  # a repair answer may return only the items it changed
                 it.status, it.status_note, it.lean_code = "formalization_failed", "the formalizer did not return this item", ""
                 continue
             skip, code = blocks[it.id]
@@ -306,6 +426,34 @@ class Pipeline:
             out.setdefault(tag, []).append(f"line {m.line - start + 1} of this item: {m.text}\n    > {line}")
         return out
 
+    def _discover(self, st: PaperState, payload: list[dict]) -> str:
+        """Before formalizing: which Mathlib names exist for this paper's concepts (local Lean only)."""
+        if not (self.local and self.s.use_mathlib):
+            return ""
+        from .grounding import library_facts
+
+        self._event(st, "Looking up the Mathlib notions this paper needs")
+        try:
+            raw = self._ask(prompts.SYSTEM_DISCOVER, prompts.discover_prompt(payload), think=False)
+            data = prompts.parse_json_block(raw)
+            concepts = data.get("concepts", []) if isinstance(data, dict) else []
+            facts = library_facts(self.ws, [c for c in concepts if isinstance(c, dict)],
+                                  min(600, self.s.lean_timeout_seconds))
+        except Exception as e:  # discovery only helps; never block the paper on it
+            self._event(st, f"Mathlib lookup skipped: {e}")
+            return ""
+        if facts:
+            self._event(st, f"Found {facts.count(chr(10)) } Mathlib facts for the formalizer")
+        return facts
+
+    def _grounding(self, code: str, errors: str, preamble: str = "") -> str:
+        """Real library signatures for the names the failing lines use (local Lean only)."""
+        if not self.local or not errors:
+            return ""
+        from .grounding import grounding_text
+
+        return grounding_text(self.ws, code, errors, preamble, min(600, self.s.lean_timeout_seconds))
+
     @staticmethod
     def _problem_text(problems: dict[str, list[str]]) -> str:
         parts = []
@@ -325,19 +473,42 @@ class Pipeline:
             if it.is_theorem:
                 row["lean_name"] = it.lean_name
             payload.append(row)
-        answer = self._ask(prompts.SYSTEM_FORMALIZE, prompts.formalize_prompt(payload, st.namespace, self.s.use_mathlib))
+        library = self._discover(st, payload)
+        answer = self._ask(prompts.SYSTEM_FORMALIZE,
+                           prompts.formalize_prompt(payload, st.namespace, self.s.use_mathlib, library))
+        fa = prompts.parse_formalization(answer)
+        skipped = [(bid, why) for bid, why, _ in fa.blocks if why]
+        if fa.blocks and len(skipped) * 2 > len(payload):
+            # most items given up on: show the reasons the real library, once
+            self._event(st, f"The AI skipped {len(skipped)} of {len(payload)} items; asking it to reconsider "
+                            "with what Mathlib actually provides")
+            why = "\n".join(f"{bid}: {w}" for bid, w in skipped)[:6000]
+            answer = self._ask(prompts.SYSTEM_FORMALIZE, prompts.skip_review_prompt(answer, why, library))
         problems: dict[str, list[str]] = {}
+        good = answer
         for attempt in range(1, self.s.max_statement_attempts + 1):
-            problems = self._apply_formalization(st, answer)
+            problems = self._apply_formalization(st, answer, repair=attempt > 1)
             # Compile everything that passed the text checks, so one repair round sees all errors.
             for k, v in self._compile_statements(st, exclude=set(problems)).items():
                 problems.setdefault(k, []).extend(v)
             if not problems:
                 break
             self._event(st, f"Statements: attempt {attempt} has errors in {len(problems)} place(s)")
+            if prompts.parse_formalization(answer).blocks:
+                good = answer
             if attempt < self.s.max_statement_attempts:
-                answer = self._ask(prompts.SYSTEM_FORMALIZE, prompts.formalize_repair_prompt(answer, self._problem_text(problems)))
+                errs = self._problem_text(problems)
+                fa = prompts.parse_formalization(good)
+                api = self._grounding("\n".join([fa.preamble, *(c for _, _, c in fa.blocks)]), errs, fa.preamble)
+                if api:
+                    self._event(st, "Looked up the real signatures of the library names involved")
+                answer = self._ask(prompts.SYSTEM_FORMALIZE, prompts.formalize_repair_prompt(good, errs, api))
 
+        if any(m.startswith("your answer contained no") for m in problems.get("__general__", [])):
+            # the last answer was malformed: fall back to the last good one
+            problems = self._apply_formalization(st, good, repair=True)
+            for k, v in self._compile_statements(st, exclude=set(problems)).items():
+                problems.setdefault(k, []).extend(v)
         # Isolate what still fails so the rest of the paper can go ahead.
         tried_without_preamble = False
         guard_rounds = 0
@@ -356,9 +527,9 @@ class Pipeline:
             problems = self._compile_statements(st)
         formalized = [i for i in st.items if i.status == "formalized"]
         if not formalized:
-            st.stage = DONE
-            self._finalize(st)
-            return
+            notes = "; ".join(sorted({i.status_note[:120] for i in st.items if i.status_note}))[:600]
+            raise ValueError(f"no statement could be formalized ({notes}). Nothing was published; "
+                             "check the AI answers in .amrfvs/ai-log, then resume.")
         self._fidelity(st, formalized)
         st.stage = AWAITING_APPROVAL
         suspect = sum(i.fidelity == "suspect" for i in formalized)
@@ -453,6 +624,9 @@ class Pipeline:
             res = self.ws.check(code, self.s.lean_timeout_seconds)
             if res.errors:
                 rec["errors"] = format_errors(res.errors, code, line_offset=start - 1)
+                api = self._grounding(candidate, rec["errors"], st.preamble)
+                if api:
+                    rec["errors"] += "\n\n" + api
                 self._event(st, f"{it.label}: attempt {it.attempts} failed ({len(res.errors)} Lean error(s))")
                 continue
             axs = res.axioms.get(full_name)

@@ -244,7 +244,18 @@ def _interactive_approval(pipe, st: PaperState) -> PaperState | None:
     _show_statements(st)
     console.print()
     console.print("The AI may only change [bold]proofs[/bold] from now on; the approved statements are locked.")
-    choice = Prompt.ask("Approve [bold]a[/bold]ll, [bold]r[/bold]eview one by one, or decide [bold]l[/bold]ater?", choices=["a", "r", "l"], default="a")
+    pending = [i for i in st.items if i.status == "formalized"]
+    flagged = [i for i in pending if i.fidelity == "suspect"]
+    if flagged:
+        console.print(f"[bold yellow]⚠ {len(flagged)} of {len(pending)} statements were flagged as suspect[/bold yellow]"
+                      " (see Issues above). [bold]a[/bold] approves only the others.")
+    if len(flagged) == len(pending):
+        choice = Prompt.ask("[bold]r[/bold]eview one by one, or decide [bold]l[/bold]ater?", choices=["r", "l"], default="l")
+    else:
+        choice = Prompt.ask(
+            f"Approve [bold]a[/bold]ll {'faithful ' if flagged else ''}({len(pending) - len(flagged)}), "
+            "[bold]r[/bold]eview one by one, or decide [bold]l[/bold]ater?",
+            choices=["a", "r", "l"], default="r" if flagged else "a")
     if choice == "l":
         console.print(f"Later: [bold]amrfvs approve {st.id} --all[/bold]  (or --item <id> / --reject <id>)")
         return None
@@ -326,7 +337,8 @@ def verify(
 @app.command()
 def approve(
     paper_id: str = typer.Argument(..., help="Paper id (see `amrfvs status`)."),
-    all_: bool = typer.Option(False, "--all", help="Approve every statement."),
+    all_: bool = typer.Option(False, "--all", help="Approve every statement the fidelity check found faithful."),
+    include_suspect: bool = typer.Option(False, "--include-suspect", help="With --all: also approve flagged statements."),
     item: Optional[List[str]] = typer.Option(None, "--item", "-i", help="Approve only these item ids (repeatable)."),
     reject: Optional[List[str]] = typer.Option(None, "--reject", "-r", help="Reject these item ids (repeatable)."),
     show: bool = typer.Option(False, "--show", help="Only show the statements."),
@@ -343,7 +355,14 @@ def approve(
         if not (all_ or item or reject):
             console.print(f"\nApprove with: amrfvs approve {paper_id} --all   (or --item <id> / --reject <id>)")
         return
-    st = pipe.approve(st, approve_ids=None if all_ else list(item or []), reject_ids=list(reject or []))
+    ids = None if all_ and not item else list(item or [])
+    if all_ and item:  # --all plus explicit ids: the faithful ones and the ones named
+        ids = [i.id for i in st.items if i.status == "formalized" and (i.fidelity != "suspect" or include_suspect)] + ids
+    try:
+        st = pipe.approve(st, approve_ids=ids, reject_ids=list(reject or []), include_suspect=include_suspect)
+    except ValueError as e:
+        console.print(f"[red]{e}[/red]")
+        raise typer.Exit(1)
     if run:
         st = pipe.run(st)
         _final_line(st)

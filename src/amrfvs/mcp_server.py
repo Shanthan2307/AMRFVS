@@ -213,6 +213,8 @@ def approve_statements(
     paper_id: str, approve_ids: list[str] | None = None, reject_ids: list[str] | None = None, approve_all: bool = False
 ) -> dict:
     """Lock the statements the researcher approved and continue proving in the background.
+    approve_all approves the statements the fidelity check found faithful; statements flagged as
+    suspect are locked only if their ids are in approve_ids (show them to the researcher first).
     Statements neither approved nor listed are treated as rejected. Only call this with the
     researcher's explicit decision."""
     s = _settings()
@@ -220,7 +222,12 @@ def approve_statements(
         raise ValueError("pass approve_ids, or approve_all=true if the researcher approved everything")
     pipe = build_pipeline(s)
     st = pipe.store.load(paper_id)
-    pipe.approve(st, approve_ids=None if approve_all else approve_ids, reject_ids=reject_ids or [])
+    ids = None
+    if approve_all and approve_ids:
+        ids = [i.id for i in st.items if i.status == "formalized" and i.fidelity != "suspect"] + list(approve_ids)
+    elif not approve_all:
+        ids = list(approve_ids or [])
+    pipe.approve(st, approve_ids=ids, reject_ids=reject_ids or [])
     _start(paper_id, lambda: pipe.run(pipe.store.load(paper_id)))
     return {"paper_id": paper_id, "locked": sum(i.approved for i in st.items), "next": "Proving started; poll job_status."}
 
