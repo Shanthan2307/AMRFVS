@@ -6,6 +6,8 @@ is called through the `openai` SDK's Chat Completions API, which they all expose
 """
 from __future__ import annotations
 
+import time
+
 from typing import Callable, Protocol
 
 from .config import Settings, get_ai_key
@@ -95,37 +97,71 @@ class AnthropicLLM:
 
 
 class OpenAICompatLLM:
+    STALL_SECONDS = 300.0
+    ATTEMPTS = 3
+
     def __init__(self, provider: str, model: str, api_key: str | None, base_url: str | None):
         import openai
 
         self._o = openai
-        self.client = openai.OpenAI(api_key=api_key or "not-needed", base_url=base_url or None, timeout=3600.0)
+        # Streamed, with a short gap limit: a connection that goes quiet (e.g. after the laptop
+        # slept) fails after STALL_SECONDS instead of hanging for hours.
+        self.client = openai.OpenAI(
+            api_key=api_key or "not-needed", base_url=base_url or None, max_retries=2,
+            timeout=openai.Timeout(connect=30.0, read=self.STALL_SECONDS, write=120.0, pool=60.0),
+        )
+        try:  # openai >= 3 ships its own HTTP library; older versions use httpx
+            import httpx2 as _h
+        except ImportError:
+            import httpx as _h
+        self._transport_error = _h.TransportError
         self.provider = provider
         self.model = model
         self.name = f"{provider}:{model}"
 
     def complete(self, system: str, prompt: str) -> str:
         o = self._o
+        last: Exception | None = None
+        for attempt in range(self.ATTEMPTS):
+            try:
+                return self._stream_once(system, prompt)
+            except o.AuthenticationError as e:
+                raise LLMError(f"{self.provider} rejected the API key (401). Run `amrfvs init` to enter a new one.") from e
+            except o.NotFoundError as e:
+                raise LLMError(f"{self.provider}: model {self.model!r} not found.") from e
+            except o.RateLimitError as e:
+                last = e
+            except o.APIStatusError as e:
+                if e.status_code < 500:
+                    raise LLMError(f"{self.provider} API error {e.status_code}: {e.message}") from e
+                last = e
+            except o.APIConnectionError as e:  # includes timeouts and stalled streams
+                last = e
+            time.sleep(min(60, 10 * 2 ** attempt))
+        raise LLMError(f"{self.name} failed after {self.ATTEMPTS} attempts: {last}") from last
+
+    def _stream_once(self, system: str, prompt: str) -> str:
+        parts: list[str] = []
+        finish = None
         try:
-            r = self.client.chat.completions.create(
-                model=self.model,
+            stream = self.client.chat.completions.create(
+                model=self.model, stream=True,
                 messages=[{"role": "system", "content": system}, {"role": "user", "content": prompt}],
             )
-        except o.AuthenticationError as e:
-            raise LLMError(f"{self.provider} rejected the API key (401). Run `amrfvs init` to enter a new one.") from e
-        except o.NotFoundError as e:
-            raise LLMError(f"{self.provider}: model {self.model!r} not found.") from e
-        except o.RateLimitError as e:
-            raise LLMError(f"{self.provider} rate limit reached after retries.") from e
-        except o.APIStatusError as e:
-            raise LLMError(f"{self.provider} API error {e.status_code}: {e.message}") from e
-        except o.APIConnectionError as e:
-            raise LLMError(f"Could not reach {self.provider}: {e}") from e
-        if not r.choices:
-            raise LLMError(f"{self.provider} returned no choices.")
-        text = r.choices[0].message.content or ""
+            with stream:
+                for chunk in stream:
+                    if not chunk.choices:
+                        continue
+                    ch = chunk.choices[0]
+                    if ch.delta and ch.delta.content:
+                        parts.append(ch.delta.content)
+                    finish = ch.finish_reason or finish
+        except self._transport_error as e:
+            # Raised mid-stream, outside the SDK's own error mapping.
+            raise self._o.APIConnectionError(message=f"stream stalled or dropped: {e}", request=None) from e
+        text = "".join(parts)
         if not text.strip():
-            raise LLMError(f"Empty response from {self.name} (finish_reason={r.choices[0].finish_reason}).")
+            raise LLMError(f"Empty response from {self.name} (finish_reason={finish}).")
         return text
 
 

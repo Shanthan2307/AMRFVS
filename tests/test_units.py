@@ -1,3 +1,4 @@
+import pytest
 import json
 
 from amrfvs import config as cfg
@@ -82,6 +83,7 @@ def test_parse_formalization_strips_file_structure():
 open Finset
 </preamble>
 <lean>
+import pytest
 import Mathlib
 namespace AMRFVS.Paper
 open Finset Real
@@ -135,3 +137,42 @@ def test_settings_and_secrets_roundtrip():
 
     mode = os.stat(cfg.config_dir() / "credentials.json").st_mode
     assert stat.S_IMODE(mode) == 0o600
+
+
+def test_stalled_stream_fails_fast(monkeypatch):
+    """A connection that goes quiet mid-answer (e.g. the laptop slept) must error, not hang."""
+    import threading
+    import time as _time
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    from amrfvs import providers as P
+
+    class H(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            b = (b'data: {"id":"x","object":"chat.completion.chunk","created":0,"model":"m",'
+                 b'"choices":[{"index":0,"delta":{"content":"par"}}]}\n\n')
+            self.wfile.write(b"%x\r\n%s\r\n" % (len(b), b))
+            self.wfile.flush()
+            _time.sleep(5)
+
+        def log_message(self, *a):
+            pass
+
+    srv = HTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    monkeypatch.setattr(P.OpenAICompatLLM, "STALL_SECONDS", 1.0)
+    monkeypatch.setattr(P.OpenAICompatLLM, "ATTEMPTS", 2)
+    monkeypatch.setattr(P.time, "sleep", lambda s: None)
+    llm = P.OpenAICompatLLM("custom", "m", "k", f"http://127.0.0.1:{srv.server_port}/v1")
+    t = _time.time()
+    with pytest.raises(P.LLMError, match="failed after 2 attempts"):
+        llm.complete("s", "p")
+    assert _time.time() - t < 10
+    srv.shutdown()
