@@ -447,6 +447,8 @@ def doctor(ping: bool = typer.Option(False, "--ping", help="Also send a tiny req
     if s.lean_mode == "local":
         line(ws.deps_ready(), "Mathlib downloaded" if s.use_mathlib else "No Mathlib needed", "" if ws.deps_ready() else "run `amrfvs setup-lean`")
     console.print("[bold green]All good.[/bold green]" if ok else "[bold yellow]Some checks failed.[/bold yellow]")
+    if not ok:
+        raise typer.Exit(1)
 
 
 @config_app.command("show")

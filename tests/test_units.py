@@ -76,6 +76,27 @@ theorem thm_3 (n : Nat) : n + 0 = n := by sorry
     assert fa.blocks[2][2].startswith("theorem thm_3")
 
 
+def test_parse_formalization_strips_file_structure():
+    # Real model output seen with DeepSeek: a closing `end <namespace>` glued onto the last item.
+    text = """<preamble>
+open Finset
+</preamble>
+<lean>
+import Mathlib
+namespace AMRFVS.Paper
+open Finset Real
+-- @item thm-6
+theorem thm_6 : ∀ n : ℕ, ∃ p > n, Nat.Prime p ∧ p % 4 = 3 := by sorry
+
+end AMRFVS.Paper
+</lean>"""
+    fa = prompts.parse_formalization(text)
+    assert fa.preamble == "open Finset\nopen Finset Real"  # `open` above the first item is kept
+    code = fa.blocks[0][2]
+    assert "end" not in code and "namespace" not in code
+    assert prompts.split_theorem(code) == "theorem thm_6 : ∀ n : ℕ, ∃ p > n, Nat.Prime p ∧ p % 4 = 3"
+
+
 def test_parse_ci_log():
     log = (
         "2026-12-16T10:00:00.0000000Z ✖ [5/6] Building AMRFVS.Papers.Foo\n"

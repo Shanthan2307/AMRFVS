@@ -76,6 +76,9 @@ Rules:
 6. If an item genuinely cannot be formalized (missing foundations, too vague), write
    `-- @item <id> SKIP: <reason>` with no code.
 7. Do not add axioms, notation, macros or instances.
+8. Do not write `import`, `namespace`, `section` or `end` lines; AMRFVS adds the file structure.
+   Use full names (e.g. `Finset.range`, `Real.sqrt`) or put `open ...` lines in the preamble.
+   Use current Mathlib syntax, e.g. `∑ i ∈ Finset.range n, f i`.
 
 Answer in exactly this format:
 <preamble>
@@ -330,16 +333,31 @@ class FormalizationAnswer:
     raw: str
 
 
+# File-structure lines AMRFVS writes itself. Models often add them anyway (e.g. a closing
+# `end AMRFVS.Paper` after the last item), which would glue them onto an item's code.
+_STRUCTURE_LINE = re.compile(r"(?m)^[ \t]*(?:import\s.*|namespace\s.*|(?:noncomputable\s+)?section\b.*|end(?:\s+[\w.«»]+)?)[ \t]*$\n?")
+
+
+def _strip_structure(code: str) -> str:
+    return _STRUCTURE_LINE.sub("", code)
+
+
 def parse_formalization(text: str) -> FormalizationAnswer:
     lean = _tag(text, "lean")
     if lean is None:
         blocks = re.findall(r"```(?:lean4?|)\n(.*?)```", text, re.S)
         lean = blocks[-1] if blocks else ""
-    lean = _strip_fences(lean)
-    preamble = _strip_fences(_tag(text, "preamble") or "").strip()
+    lean = _strip_structure(_strip_fences(lean))
+    preamble = _strip_structure(_strip_fences(_tag(text, "preamble") or "")).strip()
     out: list[tuple[str, str, str]] = []
     marker = re.compile(r"(?m)^--\s*@item\s+(\S+)[ \t]*(.*)$")
     hits = list(marker.finditer(lean))
+    # Models often put `open ...` lines at the top of the Lean block instead of in <preamble>.
+    head = lean[: hits[0].start()] if hits else ""
+    extra = [ln.strip() for ln in head.splitlines() if re.match(r"\s*(?:open|variable|universe|set_option)\b", ln)]
+    extra = [ln for ln in extra if ln not in preamble.splitlines()]
+    if extra:
+        preamble = "\n".join([preamble, *extra]).strip()
     for k, mm in enumerate(hits):
         end = hits[k + 1].start() if k + 1 < len(hits) else len(lean)
         code = lean[mm.end() : end].strip("\n").rstrip()

@@ -278,21 +278,21 @@ class Pipeline:
                 problems.setdefault(it.id, []).extend(f"forbidden: {v}" for v in viol)
         return problems
 
-    def _statements_file(self, st: PaperState) -> FileBuilder:
+    def _statements_file(self, st: PaperState, exclude: set[str] = frozenset()) -> FileBuilder:
         fb = FileBuilder()
         fb.add(self.ws.header())
         fb.add(f"namespace {st.namespace}")
         if st.preamble:
             fb.add(st.preamble, tag="__preamble__")
         for it in st.items:
-            if it.status != "formalized":
+            if it.status != "formalized" or it.id in exclude:
                 continue
             fb.add(it.lean_code + (" := by\n  sorry" if it.is_theorem else ""), tag=it.id)
         fb.add(f"end {st.namespace}")
         return fb
 
-    def _compile_statements(self, st: PaperState) -> dict[str, list[str]]:
-        fb = self._statements_file(st)
+    def _compile_statements(self, st: PaperState, exclude: set[str] = frozenset()) -> dict[str, list[str]]:
+        fb = self._statements_file(st, exclude)
         if not self.local:
             return {}
         code = fb.text()
@@ -329,8 +329,9 @@ class Pipeline:
         problems: dict[str, list[str]] = {}
         for attempt in range(1, self.s.max_statement_attempts + 1):
             problems = self._apply_formalization(st, answer)
-            if not problems:
-                problems = self._compile_statements(st)
+            # Compile everything that passed the text checks, so one repair round sees all errors.
+            for k, v in self._compile_statements(st, exclude=set(problems)).items():
+                problems.setdefault(k, []).extend(v)
             if not problems:
                 break
             self._event(st, f"Statements: attempt {attempt} has errors in {len(problems)} place(s)")

@@ -74,7 +74,7 @@ amrfvs init
 The setup asks for:
 
 1. **An AI provider and key.** Supported providers: Anthropic (Claude), OpenAI, Google Gemini,
-   OpenRouter, DeepSeek, Mistral, Groq, Ollama (local, no key), or any OpenAI-compatible
+   OpenRouter, DeepSeek, Featherless, Mistral, Groq, Ollama (local, no key), or any OpenAI-compatible
    endpoint. The key is stored in your OS keychain. Without a keychain it goes to
    `~/.config/amrfvs/credentials.json` with owner-only permissions. Environment variables
    (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, ... or `AMRFVS_AI_API_KEY`) take priority.
