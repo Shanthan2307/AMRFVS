@@ -72,6 +72,7 @@ class Settings:
     max_ci_rounds: int = 3
     ci_timeout_minutes: int = 60
     lean_timeout_seconds: int = 900
+    max_output_tokens: int = 32768
     # Notifications
     notify_desktop: bool = True
     notify_webhook: str = ""  # Slack / Discord / Teams incoming webhook

@@ -45,6 +45,8 @@ def guess_title(text: str, fallback: str) -> str:
 def module_name(title: str) -> str:
     """A Lean-safe CamelCase module name, also used as the paper id."""
     words = re.findall(r"[A-Za-z0-9]+", title)
+    if title.isupper():  # an all-caps title would give an unreadable id
+        words = [w.capitalize() for w in words]
     name = "".join(w[:1].upper() + w[1:] for w in words)[:60] or "Paper"
     if not name[0].isalpha():
         name = "P" + name

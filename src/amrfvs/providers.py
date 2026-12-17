@@ -6,6 +6,7 @@ is called through the `openai` SDK's Chat Completions API, which they all expose
 """
 from __future__ import annotations
 
+import re
 import time
 
 from typing import Callable, Protocol
@@ -100,7 +101,8 @@ class OpenAICompatLLM:
     STALL_SECONDS = 300.0
     ATTEMPTS = 3
 
-    def __init__(self, provider: str, model: str, api_key: str | None, base_url: str | None):
+    def __init__(self, provider: str, model: str, api_key: str | None, base_url: str | None,
+                 max_tokens: int | None = 32768):
         import openai
 
         self._o = openai
@@ -118,6 +120,10 @@ class OpenAICompatLLM:
         self.provider = provider
         self.model = model
         self.name = f"{provider}:{model}"
+        # Reasoning models spend output tokens thinking before they answer; providers' default
+        # limits are often too small. OpenAI's own API takes max_completion_tokens instead.
+        self.max_tokens = max_tokens
+        self._max_param = "max_completion_tokens" if provider == "openai" else "max_tokens"
 
     def complete(self, system: str, prompt: str) -> str:
         o = self._o
@@ -132,6 +138,10 @@ class OpenAICompatLLM:
             except o.RateLimitError as e:
                 last = e
             except o.APIStatusError as e:
+                cap = _limit_from_error(e, self.max_tokens) if self.max_tokens else None
+                if e.status_code == 400 and cap and cap < self.max_tokens:
+                    self.max_tokens = cap  # provider told us its limit: use it and retry now
+                    continue
                 if e.status_code < 500:
                     raise LLMError(f"{self.provider} API error {e.status_code}: {e.message}") from e
                 last = e
@@ -144,8 +154,9 @@ class OpenAICompatLLM:
         parts: list[str] = []
         finish = None
         try:
+            extra = {self._max_param: self.max_tokens} if self.max_tokens else {}
             stream = self.client.chat.completions.create(
-                model=self.model, stream=True,
+                model=self.model, stream=True, **extra,
                 messages=[{"role": "system", "content": system}, {"role": "user", "content": prompt}],
             )
             with stream:
@@ -161,8 +172,24 @@ class OpenAICompatLLM:
             raise self._o.APIConnectionError(message=f"stream stalled or dropped: {e}", request=None) from e
         text = "".join(parts)
         if not text.strip():
+            if finish == "length":
+                raise LLMError(
+                    f"{self.name} used its whole output budget ({self.max_tokens or 'provider default'} tokens) "
+                    "before answering (reasoning models think first). Raise it with "
+                    "`amrfvs config set max_output_tokens <n>` or pick a model with a larger output limit.")
             raise LLMError(f"Empty response from {self.name} (finish_reason={finish}).")
         return text
+
+
+def _limit_from_error(e, requested: int) -> int | None:
+    """The provider's output-token maximum from a 'max_tokens too large' error, if it names one:
+    the largest number in the message below what we asked for."""
+    msg = str(getattr(e, "message", "") or e)
+    if "token" not in msg.lower():
+        return None
+    nums = [int(n) for n in re.findall(r"(?<![\d.])(\d{3,7})(?!\d|\.\d)", msg)]
+    below = [n for n in nums if 256 <= n < requested]
+    return max(below) if below else None
 
 
 class ScriptedLLM:
@@ -197,6 +224,6 @@ def make_llm(s: Settings) -> LLM:
     try:
         if info["kind"] == "anthropic":
             return AnthropicLLM(s.model, key, s.effort, s.base_url or None)
-        return OpenAICompatLLM(s.provider, s.model, key, s.resolved_base_url())
+        return OpenAICompatLLM(s.provider, s.model, key, s.resolved_base_url(), max_tokens=s.max_output_tokens)
     except Exception as e:  # SDK constructors raise when no credentials can be found
         raise LLMError(f"Could not set up {info['label']}: {e}") from e

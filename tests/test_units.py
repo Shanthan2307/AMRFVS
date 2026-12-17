@@ -83,7 +83,6 @@ def test_parse_formalization_strips_file_structure():
 open Finset
 </preamble>
 <lean>
-import pytest
 import Mathlib
 namespace AMRFVS.Paper
 open Finset Real
@@ -176,3 +175,19 @@ def test_stalled_stream_fails_fast(monkeypatch):
         llm.complete("s", "p")
     assert _time.time() - t < 10
     srv.shutdown()
+
+
+def test_output_limit_from_provider_error():
+    from amrfvs.providers import _limit_from_error
+
+    msg = ("Error code: 400 - The requested 'max_tokens' of 131072 exceeds the maximum allowed "
+           "for this model, which is 32768. Please reduce 'max_tokens'.")
+    assert _limit_from_error(Exception(msg), 131072) == 32768
+    assert _limit_from_error(Exception("context length is 262144 tokens"), 32768) is None
+    assert _limit_from_error(Exception("invalid model name 12345"), 32768) is None
+
+
+def test_module_name_all_caps_title():
+    assert module_name("APPELL'S HYPERGEOMETRIC SERIES OVER FINITE FIELDS") == \
+        "AppellSHypergeometricSeriesOverFiniteFields"
+    assert module_name("Elementary Sums: an AMRFVS Test") == "ElementarySumsAnAMRFVSTest"
