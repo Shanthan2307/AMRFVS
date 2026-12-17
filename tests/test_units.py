@@ -1,0 +1,116 @@
+import json
+
+from amrfvs import config as cfg
+from amrfvs import guard_core as g
+from amrfvs import prompts
+from amrfvs.github import parse_ci_log
+from amrfvs.ingest import guess_title, module_name
+
+
+def test_strip_comments_and_scan():
+    code = "theorem t : True := by\n  -- sorry here is only a comment\n  /- and /- nested sorry -/ -/\n  trivial\n"
+    assert g.scan(code) == []
+    assert g.scan("by sorry")
+    assert g.scan("theorem x : 1 = 1 := by native_decide")
+    assert g.scan("axiom cheat : False")
+    assert g.scan("by\n  run_tac pure ()")
+    # strings are scanned too (conservative: s!"{sorry}" would hide code inside a string)
+    assert g.scan('def s := "sorry"')
+    assert g.scan("by exact sorry_free_lemma") == []  # identifier containing 'sorry'
+    assert g.scan("elab \"x\" : tactic => pure ()")
+    assert g.scan("def f : IO Unit := IO.println \"hi\"")
+
+
+def test_helper_rules():
+    assert g.scan("instance : Inhabited Nat := ⟨0⟩", helpers=True)
+    assert g.scan("open Real", helpers=True)
+    assert g.scan("theorem foo_aux (n : Nat) : n = n := rfl", helpers=True) == []
+    assert g.scan("instance : Inhabited Nat := ⟨0⟩") == []  # fine outside helpers
+
+
+def test_axiom_classification():
+    msgs = [
+        {"severity": "information", "data": "'A.foo' depends on axioms: [propext, Classical.choice, Quot.sound]"},
+        {"severity": "information", "data": "'A.bar' depends on axioms: [sorryAx]"},
+        {"severity": "information", "data": "'A.baz' does not depend on any axioms"},
+        {"severity": "information", "data": "'A.nd' depends on axioms: [A.nd._native.native_decide.ax_1_1]"},
+    ]
+    ax = g.parse_axioms(msgs)
+    assert g.classify_axioms(ax["A.foo"]) == "verified"
+    assert g.classify_axioms(ax["A.bar"]) == "unproven"
+    assert g.classify_axioms(ax["A.baz"]) == "verified"
+    assert g.classify_axioms(ax["A.nd"]) == "untrusted"
+
+
+def test_parse_proof_answer_variants():
+    a = prompts.parse_proof_answer("<reflection>used wrong lemma</reflection><plan>p</plan><helpers></helpers><proof>\n```lean\nby\n  simp\n  omega\n```\n</proof>")
+    assert a.proof == "simp\nomega"
+    assert a.reflection == "used wrong lemma"
+    b = prompts.parse_proof_answer("Here:\n```lean\n  intro n\n  rfl\n```")
+    assert b.proof == "intro n\nrfl"
+
+
+def test_split_theorem():
+    assert prompts.split_theorem("lemma foo (n : Nat) : n = n := by sorry") == "theorem foo (n : Nat) : n = n"
+    assert prompts.split_theorem("theorem foo : True := by\n  sorry") == "theorem foo : True"
+    assert prompts.split_theorem("theorem foo : True := by trivial") is None
+    assert prompts.theorem_name("/-- doc -/\ntheorem thm_1 (x : Nat) : x = x") == "thm_1"
+
+
+def test_parse_formalization():
+    text = """<preamble>
+open Nat
+</preamble>
+<lean>
+-- @item def-1
+def double (n : Nat) : Nat := 2 * n
+-- @item thm-2 SKIP: needs measure theory
+-- @item thm-3
+theorem thm_3 (n : Nat) : n + 0 = n := by sorry
+</lean>
+<notes>none</notes>"""
+    fa = prompts.parse_formalization(text)
+    assert fa.preamble == "open Nat"
+    assert [b[0] for b in fa.blocks] == ["def-1", "thm-2", "thm-3"]
+    assert fa.blocks[1][1] == "needs measure theory"
+    assert fa.blocks[2][2].startswith("theorem thm_3")
+
+
+def test_parse_ci_log():
+    log = (
+        "2026-12-16T10:00:00.0000000Z ✖ [5/6] Building AMRFVS.Papers.Foo\n"
+        "2026-12-16T10:00:00.0000000Z error: ././././AMRFVS/Papers/Foo.lean:12:4: unknown identifier 'bar'\n"
+        "2026-12-16T10:00:00.0000000Z   with more detail\n"
+        "2026-12-16T10:00:00.0000000Z \n"
+        '2026-12-16T10:00:01.0000000Z AMRFVS-RESULT {"paper": "Foo", "id": "thm-1", "decl": "AMRFVS.Foo.thm_1", "status": "verified", "axioms": []}\n'
+        "2026-12-16T10:00:01.0000000Z AMRFVS-PROBLEM Foo: forbidden construct: x\n"
+    )
+    rep = parse_ci_log(log)
+    assert rep.lean_errors[0]["file"] == "AMRFVS/Papers/Foo.lean"
+    assert rep.lean_errors[0]["line"] == 12
+    assert "more detail" in rep.lean_errors[0]["message"]
+    assert rep.results[0]["status"] == "verified"
+    assert rep.problems == ["Foo: forbidden construct: x"]
+
+
+def test_titles():
+    assert guess_title("\\title{On the {Riemann} Hypothesis}\n", "x") == "On the Riemann Hypothesis"
+    assert module_name("On the Riemann Hypothesis") == "OnTheRiemannHypothesis"
+    assert module_name("2-adic numbers") == "P2AdicNumbers"
+
+
+def test_settings_and_secrets_roundtrip():
+    s = cfg.Settings(provider="openai", model="gpt-5")
+    cfg.set_setting(s, "max_proof_attempts", "9")
+    cfg.set_setting(s, "auto_push", "no")
+    cfg.save_settings(s)
+    s2 = cfg.load_settings()
+    assert s2.max_proof_attempts == 9 and s2.auto_push is False and s2.provider == "openai"
+    where = cfg.set_secret(cfg.SECRET_AI, "sk-test")
+    assert where.endswith("credentials.json")
+    assert cfg.get_ai_key(s2) == ("sk-test", "stored")
+    import os
+    import stat
+
+    mode = os.stat(cfg.config_dir() / "credentials.json").st_mode
+    assert stat.S_IMODE(mode) == 0o600
